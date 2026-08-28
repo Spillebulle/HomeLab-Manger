@@ -7,10 +7,14 @@ Generic Redfish adapter - supports:
 For HP iLO 4 only the /status key works (no full Redfish on that version).
 """
 import asyncio
+import logging
 import re
+import time
 from typing import Any
 import httpx
-from .base import BaseAdapter
+from .base import BaseAdapter, read_until_quiet
+
+logger = logging.getLogger(__name__)
 
 
 # pysnmp 7.x leaks when SnmpEngine() is built repeatedly - and the Huawei
@@ -38,6 +42,305 @@ def _to_float(v) -> float | None:
         return float(v)
     except (TypeError, ValueError):
         return None
+
+
+# ── iBMC CLI text helpers ─────────────────────────────────────────────────────
+# Huawei's iBMC has no Redfish thermal-control action on the V3 generation, so
+# fan mode and duty are only reachable through the `ipmcget` / `ipmcset`
+# commands in its SSH shell. That shell is a restricted CLI - a verb plus
+# flags, never a pipeline - and everything below works on its text.
+#
+# Verified against a 5288 V3. The output is prose, not a `Label : value`
+# table, and the three commands each answer in a different shape:
+#
+#     ipmcget -d faninfo      Current mode: auto
+#                             Current mode: manual,timeout 888 seconds.
+#                             Manual fan level is 30.
+#
+#     ipmcset -d fanmode      Set fan mode successfully.
+#                             Current Mode:       manual
+#                             Time out    :       4294967295 seconds
+#
+#     ipmcset -d fanlevel     Set fan level successfully.
+#                             Current Mode:        manual, timeout 261 seconds.
+#                             Manual Fan Level:    40%
+#
+# So each field is pulled by regex from the whole capture. `[^\d\r\n]*` is the
+# load-bearing part: it stops a pattern at the end of its line so it cannot
+# reach into the next line's number. Without it the level pattern matches
+# "Set fan level successfully." and then swallows the timeout from the line
+# below, reporting a 261% fan.
+_FAN_MODE_RE    = re.compile(r"\b(manual|auto)\b", re.I)
+_FAN_TIMEOUT_RE = re.compile(r"time\s*out[^\d\r\n]*(\d+)", re.I)
+_FAN_LEVEL_RE   = re.compile(r"fan\s+level[^\d\r\n]*(\d+)", re.I)
+
+
+def _ibmc_set_failed(output: str) -> str | None:
+    """Return the reason an `ipmcset` did not take, or None if it did.
+
+    Success is stated ("Set fan mode successfully."); failure is not. The
+    firmware answers a bad command with prose that shares no common prefix -
+    "Too many parameters.", "Input parameter[-d] error" - and still exits 0, so
+    matching on the *success* wording is the only reliable test. An empty
+    capture is read as success: some setters print nothing, and there is no
+    evidence either way to report."""
+    text = (output or "").strip()
+    if not text or re.search(r"success", text, re.I):
+        return None
+    return text.split("\n")[0].strip()
+
+
+def _strip_cli_noise(raw: str, command: str) -> str:
+    """Drop the echoed command line and the redrawn prompt from a shell
+    capture, so the console shows the output and nothing else.
+
+    Line endings are normalised first, and bare CR counts as a break: a PTY
+    capture from this firmware can arrive CRLF, LF or CR-only, and stripping CR
+    the way the D-Link path does would fuse a CR-only capture into one line -
+    which defeats the end-of-line guards in the parsers above."""
+    text = (raw or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    if lines and command.strip() and command.strip() in lines[0]:
+        lines = lines[1:]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if lines and lines[-1].rstrip().endswith(("->", "#", "$", ">")):
+        lines.pop()
+    return "\n".join(lines).strip("\n")
+
+
+def _parse_faninfo(text: str) -> dict:
+    """Pull mode / duty / remaining timeout out of any of the three shapes
+    above. In auto mode the firmware prints the mode alone, so level and
+    timeout are absent rather than zero."""
+    body = text or ""
+    m_mode    = _FAN_MODE_RE.search(body)
+    m_timeout = _FAN_TIMEOUT_RE.search(body)
+    m_level   = _FAN_LEVEL_RE.search(body)
+    mode = m_mode.group(1).lower() if m_mode else None
+    return {
+        "mode":       mode,
+        "modeRaw":    m_mode.group(1) if m_mode else None,
+        "level":      int(m_level.group(1)) if m_level else None,
+        "timeoutSec": int(m_timeout.group(1)) if m_timeout else None,
+    }
+
+
+# A long log (`ipmcget -d sel`) can stop at a pager rather than the prompt,
+# which reads as a truncated capture. Feed it spaces, bounded.
+_IBMC_PAGER_RE = re.compile(r"(--\s*more\s*--|press\s+any\s+key|\(q\s+to\s+quit\))", re.I)
+_IBMC_PAGER_MAX = 40
+
+
+def _parse_ledinfo(text: str) -> list[dict]:
+    """Parse `ipmcget -d ledinfo` - here the output really is a `Label : value`
+    table, in blocks that each start with `LED Name`:
+
+        LED Name               : UIDLed
+        LED Mode               : Local Control
+        LED State              : OFF
+        LED Color              : BLUE
+
+    Only the four fields worth showing are kept; the colour capabilities and
+    the per-mode defaults are noise for our purposes."""
+    leds: list[dict] = []
+    cur: dict | None = None
+    for line in (text or "").split("\n"):
+        if ":" not in line:
+            continue
+        k, _, v = line.partition(":")
+        k, v = k.strip().lower(), v.strip()
+        if k == "led name":
+            cur = {"name": v}
+            leds.append(cur)
+        elif cur is not None:
+            if   k == "led state": cur["state"] = v
+            elif k == "led mode":  cur["mode"]  = v
+            elif k == "led color": cur["color"] = v
+    return leds
+
+
+def _uid_led(leds: list[dict]) -> dict | None:
+    """The identify LED out of a ledinfo capture. Matched on the name
+    containing "uid" rather than on an exact `UIDLed`, since the other block on
+    this firmware is `SysHealLed` and there is no reason to bet on the casing."""
+    for led in leds:
+        if "uid" in (led.get("name") or "").lower():
+            return led
+    return None
+
+
+# `ipmcget -d bootdevice` answers with one line: "Boot device:    Unspecified".
+_BOOT_DEVICE_RE = re.compile(r"boot\s*device\s*:\s*(.+)", re.I)
+
+
+def _parse_bootdevice(text: str) -> str | None:
+    m = _BOOT_DEVICE_RE.search(text or "")
+    return m.group(1).strip() if m else None
+
+
+
+
+# `ipmcget -d shutdowntimeout` answers with the state, and (when enabled) the
+# value on a second line:
+#
+#     Graceful shutdown timeout state :    disabled
+#
+# Only the disabled form has been seen, so the value is read defensively: the
+# first number on any line that is not the state line. "disabled" does not
+# contain the word "enabled", so the word-boundary test is safe on both.
+def _parse_shutdown_timeout(text: str) -> dict:
+    body = text or ""
+    enabled = bool(re.search(r"\benabled\b", body, re.I))
+    seconds = None
+    for line in body.split("\n"):
+        if "state" in line.lower():
+            continue
+        m = re.search(r"(\d+)", line)
+        if m:
+            seconds = int(m.group(1))
+            break
+    return {"enabled": enabled, "seconds": seconds}
+
+
+
+
+# ── iBMC RAID CLI ─────────────────────────────────────────────────────────────
+# `ipmcget -d raid -v all` and `ipmcget -d pdinfo -v <controller> all`. Both are
+# blocks of `Label : value` separated by dashed rules, and both bury something
+# in an INDENTED sub-block that a naive line parser would flatten into the
+# wrong field:
+#
+#   raid    PHY Status  :                    <- 32 counters of zeros, all indented
+#               PHY #0 :
+#                   Invalid Dword Count : 0
+#
+#   pdinfo  Health Status : Abnormal         <- the reason, and the only place it appears
+#               Details :
+#                   Media Errors
+#
+# So indentation is significant in both: the RAID parser takes column-0 lines
+# only, and the pdinfo parser collects indented lines under `Details` as the
+# health reasons.
+_RAID_HEADER_RE = re.compile(r"RAID\s+Controller\s+#(\d+)", re.I)
+_PD_HEADER_RE   = re.compile(r"^\s*Physical\s+Drive\s+Information", re.I)
+_INT_IN_RE      = re.compile(r"-?\d+")
+
+
+def _cli_int(v: str | None) -> int | None:
+    """First integer in a value like `33(Celsius)`, `16764 GB` or `94%`."""
+    m = _INT_IN_RE.search(v or "")
+    return int(m.group()) if m else None
+
+
+def _is_rule(line: str) -> bool:
+    t = line.strip()
+    return bool(t) and set(t) == {"-"}
+
+
+# Only the fields worth a column. The rest of pdinfo - SAS addresses, hot-spare
+# role, patrol-read flag - is noise in a homelab and can be read in the console.
+_PD_FIELDS = {
+    "id":                     ("id",              _cli_int),
+    "device name":            ("name",            str),
+    "manufacturer":           ("manufacturer",    str),
+    "serial number":          ("serial",          str),
+    "model":                  ("model",           str),
+    "firmware version":       ("firmware",        str),
+    "health status":          ("health",          str),
+    "firmware status":        ("firmwareStatus",  str),
+    "power state":            ("powerState",      str),
+    "media type":             ("mediaType",       str),
+    "interface type":         ("interfaceType",   str),
+    "link speed":             ("linkSpeed",       str),
+    "drive temperature":      ("celsius",         _cli_int),
+    "capacity":               ("capacityGB",      _cli_int),
+    "remnant media wearout":  ("wearout",         str),
+    "rebuild in progress":    ("rebuilding",      str),
+    "media error count":      ("mediaErrors",     _cli_int),
+    "prefail error count":    ("prefailErrors",   _cli_int),
+    "other error count":      ("otherErrors",     _cli_int),
+}
+
+
+def _parse_pdinfo(text: str) -> list[dict]:
+    """Parse `ipmcget -d pdinfo -v <n> all` into one dict per physical drive.
+
+    `id` is the drive's handle for `ipmcset -d locate` - NOT its slot number,
+    which is a different thing that pdinfo filters by but does not print. Get
+    that wrong and you blink the wrong bay."""
+    drives: list[dict] = []
+    cur: dict | None = None
+    in_details = False
+
+    for line in (text or "").split("\n"):
+        if _is_rule(line) or not line.strip():
+            continue
+        if _PD_HEADER_RE.match(line):
+            cur = {"details": []}
+            drives.append(cur)
+            in_details = False
+            continue
+        if cur is None:
+            continue
+
+        if ":" in line:
+            key, _, value = line.partition(":")
+            key, value = key.strip().lower(), value.strip()
+            if key == "details":
+                in_details = True   # reasons follow on their own indented lines
+                continue
+            in_details = False
+            mapped = _PD_FIELDS.get(key)
+            if mapped:
+                field, cast = mapped
+                cur[field] = cast(value) if value else None
+        elif in_details:
+            cur["details"].append(line.strip())
+
+    return [d for d in drives if d.get("id") is not None]
+
+
+_RAID_FIELDS = {
+    "controller name":  "name",
+    "controller type":  "type",
+    "component name":   "componentName",
+    "controller mode":  "mode",
+    "controller health": "health",
+    "firmware version": "firmware",
+    "memory size":      "memory",
+    "device interface": "interface",
+    "bbu status":       "bbuStatus",
+    "bbu type":         "bbuType",
+    "bbu health":       "bbuHealth",
+}
+
+
+def _parse_raidinfo(text: str) -> list[dict]:
+    """Parse `ipmcget -d raid -v all`. Only column-0 lines are read, which is
+    what keeps the indented per-PHY error counters - eight blocks of four
+    zeros - out of the controller's own fields."""
+    ctrls: list[dict] = []
+    cur: dict | None = None
+
+    for line in (text or "").split("\n"):
+        if _is_rule(line) or not line.strip():
+            continue
+        m = _RAID_HEADER_RE.search(line)
+        if m:
+            cur = {"index": int(m.group(1))}
+            ctrls.append(cur)
+            continue
+        if cur is None or line[:1].isspace():
+            continue   # indented => inside the PHY sub-block
+        if ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        field = _RAID_FIELDS.get(key.strip().lower())
+        if field and value.strip():
+            cur[field] = value.strip()
+
+    return ctrls
 
 
 class RedfishAdapter(BaseAdapter):
@@ -73,12 +376,25 @@ class RedfishAdapter(BaseAdapter):
         },
     ]
 
+    # The Config tab's fan control talks to iBMC's `ipmcget`/`ipmcset` shell -
+    # Redfish 1.0.2 on this generation has no thermal-control action at all.
+    # Optional: without it the box just loses the Config tab.
+    IBMC_SSH_REQUIREMENT = {
+        "service": "SSH (iBMC CLI)",
+        "transport": "tcp",
+        "port": 22,
+        "description": "ipmcget/ipmcset - fan mode and speed (no Redfish equivalent on iBMC)",
+        "required": False,
+    }
+
     def requirements(self) -> list[dict]:
         port = int(self.credentials.get("port") or 443)
         out = [{**r, "port": port} for r in self.REQUIREMENTS]
         if self.adapter_type == "ibmc":
             snmp_port = int(self.credentials.get("snmp_port") or 161)
             out += [{**r, "port": snmp_port} for r in self.IBMC_EXTRA_REQUIREMENTS]
+            if self._ibmc_cli_enabled():
+                out.append({**self.IBMC_SSH_REQUIREMENT, "port": self._ibmc_ssh_port()})
         return out
 
     def __init__(self, hostname: str, credentials: dict):
@@ -110,7 +426,14 @@ class RedfishAdapter(BaseAdapter):
         return self._http
 
     def get_supported_cache_keys(self) -> list[str]:
-        return ["status", "hardware", "storage", "network", "power", "sensors"]
+        keys = ["status", "hardware", "storage", "network", "power", "sensors"]
+        # `config` is the iBMC CLI read-back (fan mode / level / timeout). Only
+        # Huawei has the ipmcget shell, and only when the user hasn't turned the
+        # CLI off - otherwise every poll would pay an SSH connect timeout for a
+        # key nothing can render.
+        if self.adapter_type == "ibmc" and self._ibmc_cli_enabled():
+            keys.append("config")
+        return keys
 
     # ── HTTP helpers ──────────────────────────────────────────────────────────
 
@@ -214,6 +537,7 @@ class RedfishAdapter(BaseAdapter):
         if cache_key == "network":  return await self._network(sid)
         if cache_key == "power":    return await self._power()
         if cache_key == "sensors":  return await self._sensors()
+        if cache_key == "config":   return await self._ibmc_config()
         raise ValueError(f"Unknown cache key: {cache_key!r}")
 
     async def _status(self, sid: str) -> dict:
@@ -823,7 +1147,19 @@ class RedfishAdapter(BaseAdapter):
                         ctrl["manufacturer"] = raid.get("manufacturer")
                         ctrl["boardId"]      = raid.get("boardId")
 
-        return {"controllers": controllers, "disks": disks}
+        result = {"controllers": controllers, "disks": disks}
+
+        # Redfish 1.0.2 names the controller "Storage" and gives drives with no
+        # temperature, no error counts and no reason behind a bad health. The
+        # CLI has all three - and the drive id that `locate` takes, which
+        # exists nowhere else.
+        if self.adapter_type == "ibmc" and self._ibmc_cli_enabled():
+            try:
+                result.update(await self._ibmc_storage_cli())
+            except Exception as exc:
+                logger.warning("iBMC storage CLI enrichment failed on %s: %s", self.hostname, exc)
+
+        return result
 
     async def _network(self, sid: str) -> dict:
         # Huawei iBMC exposes only EthernetInterfaces (no NetworkInterfaces);
@@ -949,6 +1285,367 @@ class RedfishAdapter(BaseAdapter):
 
         return {"temperatures": temps, "fans": fans}
 
+    # ── iBMC CLI (SSH) ────────────────────────────────────────────────────────
+    #
+    # Everything in this section exists because iBMC's Redfish 1.0.2 has no
+    # thermal-control action at all. The `ipmcget`/`ipmcset` shell is the only
+    # way to read or set fan mode and duty on a 5288 V3 - and, once you are in
+    # there anyway, the UID LED, the boot override and the logs come free.
+
+    # The shell has no metacharacter handling to abuse, but an API key can post
+    # an arbitrary `command` straight to execute_action, so the console refuses
+    # anything that could start a second command line - and anything that isn't
+    # one of the two config verbs.
+    _IBMC_CLI_VERBS = ("ipmcget", "ipmcset")
+    _IBMC_CLI_BANNED_RE = re.compile(r"[;&|`$<>\\\n\r]")
+
+    # Documented ceiling for `ipmcset -d fanmode -v 1 <timeout>`. Note that 0
+    # does NOT mean "no timeout" in the usual sense - iBMC resolves it to
+    # UINT32_MAX (~136 years), which is how a manual setting is made permanent.
+    _IBMC_FAN_TIMEOUT_MAX = 100_000_000
+
+    # `ipmcset -d bootdevice -v ?` on 5288 V3. The gaps are the firmware's, not
+    # ours - 3 and 4 are not offered - so the set is a whitelist, not a range.
+    _IBMC_BOOT_OPTIONS = {
+        "0":   "No override",
+        "1":   "Force PXE",
+        "2":   "Force boot from the default hard drive",
+        "5":   "Force boot from the default CD/DVD",
+        "6":   "Force boot into BIOS setup",
+        "0xF": "Force boot from floppy / primary removable media",
+    }
+
+    # The Logs tab. Fetched on demand rather than polled: these grow without
+    # bound and nothing in the UI reacts to them, so paying an SSH session per
+    # minute for them would be waste.
+    _IBMC_LOGS = {
+        "healthevents": "ipmcget -d healthevents",
+        "sel":          "ipmcget -d sel",
+        "operatelog":   "ipmcget -d operatelog",
+    }
+
+    # The `config` cache key, and the read-back after any setter. One session
+    # covers all three, so a write and its confirmation cost one handshake.
+    _IBMC_CONFIG_READS = (
+        ("fan",        "ipmcget -d faninfo",    _parse_faninfo),
+        ("leds",       "ipmcget -d ledinfo",    _parse_ledinfo),
+        ("bootDevice", "ipmcget -d bootdevice", _parse_bootdevice),
+        ("shutdownTimeout", "ipmcget -d shutdowntimeout", _parse_shutdown_timeout),
+    )
+
+    def _ibmc_cli_enabled(self) -> bool:
+        """The CLI is on by default (iBMC ships with SSH enabled). The opt-out
+        exists so a BMC with SSH switched off doesn't pay a connect timeout on
+        every poll for a cache key nothing can render."""
+        v = self.credentials.get("ibmc_cli", True)
+        if isinstance(v, str):
+            return v.strip().lower() not in ("0", "false", "no", "off")
+        return True if v is None else bool(v)
+
+    def _ibmc_ssh_port(self) -> int:
+        try:
+            return int(self.credentials.get("ssh_port") or 22)
+        except (TypeError, ValueError):
+            return 22
+
+    async def _ibmc_cli(self, commands: list[str], read_timeout: int = 20) -> list[dict]:
+        """Run commands in one iBMC shell session, one result dict per command.
+        Always returns len(commands) entries so positional callers stay aligned
+        on failure - same contract as DLinkAdapter._cli_many."""
+        if not commands:
+            return []
+        host = self.hostname
+        port = self._ibmc_ssh_port()
+        user = self.credentials.get("ssh_username") or self.username
+        pw   = self.credentials.get("ssh_password") or self.password
+
+        def _do() -> list[dict]:
+            import paramiko
+
+            client = None
+            try:
+                client = paramiko.SSHClient()
+                client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+                client.connect(
+                    host, port=port, username=user, password=pw,
+                    timeout=8, banner_timeout=15, auth_timeout=15,
+                    look_for_keys=False, allow_agent=False,
+                )
+                # iBMC is an interactive restricted shell - exec_command is not
+                # available on it, so drive a PTY the way we do the D-Link.
+                channel = client.invoke_shell(term="vt100", width=200, height=2000)
+                time.sleep(1.0)
+                read_until_quiet(channel, quiet_ms=400, timeout=6)  # banner
+
+                out: list[dict] = []
+                for cmd in commands:
+                    channel.send(cmd + "\n")
+                    raw = read_until_quiet(channel, quiet_ms=700, timeout=read_timeout)
+                    # A long log can stop at a pager instead of the prompt.
+                    # Feed it spaces until it runs out - bounded, so a prompt we
+                    # don't recognise can't spin here.
+                    for _ in range(_IBMC_PAGER_MAX):
+                        if not _IBMC_PAGER_RE.search(raw[-200:]):
+                            break
+                        channel.send(" ")
+                        raw += read_until_quiet(channel, quiet_ms=700, timeout=read_timeout)
+                    out.append({
+                        "ok": True,
+                        "command": cmd,
+                        "output": _strip_cli_noise(raw, cmd),
+                    })
+                return out
+            except Exception as exc:
+                logger.warning(
+                    "iBMC SSH session to %s:%s failed: %s: %s",
+                    host, port, type(exc).__name__, exc,
+                )
+                return [{"error": f"{type(exc).__name__}: {exc}"}] * len(commands)
+            finally:
+                if client is not None:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, _do)
+
+    def _ibmc_parse_config(self, outputs: list[dict]) -> dict:
+        """Turn the _IBMC_CONFIG_READS captures into the `config` payload. A
+        single failed read leaves its own field null rather than sinking the
+        whole key - `bootdevice` is the least important of the three and is the
+        most likely to differ between firmware revisions."""
+        cfg: dict = {"cliAvailable": True}
+        for (field, _cmd, parse), r in zip(self._IBMC_CONFIG_READS, outputs):
+            if r.get("error"):
+                cfg[field] = None
+                continue
+            cfg[field] = parse(r.get("output", ""))
+        cfg["uid"] = _uid_led(cfg.get("leds") or [])
+        return cfg
+
+    async def _ibmc_config(self) -> dict:
+        """The `config` cache key: fan state, LEDs and boot override as the BMC
+        currently has them."""
+        cmds = [c for _f, c, _p in self._IBMC_CONFIG_READS]
+        results = await self._ibmc_cli(cmds)
+        first = results[0] if results else {"error": "No result from the iBMC CLI"}
+        # Every command in one session shares one connection, so a failure on
+        # the first is a failure of the session, not of that command.
+        if first.get("error"):
+            return {"cliAvailable": False, "error": first["error"]}
+        return self._ibmc_parse_config(results)
+
+    async def _ibmc_apply(self, *commands: str) -> dict:
+        """Run setters and read the whole config back in the same session.
+
+        The read-back is not decoration: the fan level does not reliably
+        survive a mode change, so the UI has to show what the BMC ended up with
+        rather than what we asked for. The config is returned even when a
+        setter failed, so the panel stays truthful next to the error."""
+        reads = [c for _f, c, _p in self._IBMC_CONFIG_READS]
+        results = await self._ibmc_cli([*commands, *reads])
+
+        failure = None
+        for cmd, r in zip(commands, results):
+            if r.get("error"):
+                return {"error": r["error"]}
+            err = _ibmc_set_failed(r.get("output", ""))
+            if err and failure is None:
+                failure = {"error": err, "command": cmd}
+
+        config = self._ibmc_parse_config(results[len(commands):])
+        if failure:
+            return {**failure, "config": config}
+        return {"ok": True, "config": config}
+
+    # ── fan ───────────────────────────────────────────────────────────────────
+
+    async def _ibmc_fan_mode(self, action: dict) -> dict:
+        mode = str(action.get("mode", "")).strip().lower()
+        if mode == "auto":
+            return await self._ibmc_apply("ipmcset -d fanmode -v 0")
+        if mode != "manual":
+            return {"error": "Unsupported fan mode: expected 'auto' or 'manual'"}
+
+        # Manual mode runs a deadman timer and the fans snap back to auto when
+        # it expires. Omitting the argument means 30 seconds, so we always send
+        # one explicitly - the caller's 0 is the permanent form.
+        try:
+            timeout = int(action.get("timeout", 0))
+        except (TypeError, ValueError):
+            return {"error": "The fan timeout must be a whole number of seconds"}
+        if not 0 <= timeout <= self._IBMC_FAN_TIMEOUT_MAX:
+            return {"error": f"The fan timeout must be between 0 and {self._IBMC_FAN_TIMEOUT_MAX} seconds"}
+
+        cmds = [f"ipmcset -d fanmode -v 1 {timeout}"]
+        # Setting the mode can clear the level, and setting the level does not
+        # restart the deadman timer - so send both in one session rather than
+        # making two round trips and a visible flicker.
+        if action.get("level") is not None:
+            level = self._ibmc_fan_level_arg(action.get("level"))
+            if isinstance(level, dict):
+                return level
+            cmds.append(f"ipmcset -d fanlevel -v {level}")
+        return await self._ibmc_apply(*cmds)
+
+    def _ibmc_fan_level_arg(self, raw) -> int | dict:
+        """Validate a duty percentage; returns an error dict on bad input."""
+        try:
+            level = int(raw)
+        except (TypeError, ValueError):
+            return {"error": "The fan level must be a whole percentage"}
+        if not 0 <= level <= 100:
+            return {"error": "The fan level must be between 0 and 100"}
+        return level
+
+    async def _ibmc_fan_level(self, action: dict) -> dict:
+        level = self._ibmc_fan_level_arg(action.get("level"))
+        if isinstance(level, dict):
+            return level
+        return await self._ibmc_apply(f"ipmcset -d fanlevel -v {level}")
+
+    # ── chassis ───────────────────────────────────────────────────────────────
+
+    async def _ibmc_identify(self, action: dict) -> dict:
+        """`ipmcset -d identify -v <0-255 | force>`. 0 turns the UID LED off;
+        `force` leaves it on with no timer."""
+        raw = action.get("value")
+        if isinstance(raw, str) and raw.strip().lower() == "force":
+            arg = "force"
+        else:
+            try:
+                seconds = int(raw)
+            except (TypeError, ValueError):
+                return {"error": "The identify duration must be a whole number of seconds, or 'force'"}
+            if not 0 <= seconds <= 255:
+                return {"error": "The identify duration must be between 0 and 255 seconds"}
+            arg = str(seconds)
+        return await self._ibmc_apply(f"ipmcset -d identify -v {arg}")
+
+    async def _ibmc_boot_device(self, action: dict) -> dict:
+        """`ipmcset -d bootdevice -v <option>`. The option set is a whitelist -
+        the firmware offers 0/1/2/5/6/0xF and nothing in between."""
+        raw = str(action.get("option", "")).strip()
+        option = next((k for k in self._IBMC_BOOT_OPTIONS if k.lower() == raw.lower()), None)
+        if option is None:
+            return {"error": f"Unsupported boot device option: {raw!r}"}
+        return await self._ibmc_apply(f"ipmcset -d bootdevice -v {option}")
+
+    # `ipmcset -d shutdowntimeout -v <time>`: 0 disables the timeout entirely,
+    # anything else enables it and must land in this range.
+    _IBMC_SHUTDOWN_MIN = 10
+    _IBMC_SHUTDOWN_MAX = 6000
+
+    async def _ibmc_shutdown_timeout(self, action: dict) -> dict:
+        """How long the BMC waits for a graceful shutdown before forcing the
+        power off. Relevant to the UPS outage plan: a `graceful_shutdown` rule
+        assumes the OS actually gets there."""
+        try:
+            seconds = int(action.get("seconds"))
+        except (TypeError, ValueError):
+            return {"error": "The shutdown timeout must be a whole number of seconds"}
+        if seconds != 0 and not self._IBMC_SHUTDOWN_MIN <= seconds <= self._IBMC_SHUTDOWN_MAX:
+            return {"error": f"The shutdown timeout must be 0 (off) or between "
+                             f"{self._IBMC_SHUTDOWN_MIN} and {self._IBMC_SHUTDOWN_MAX} seconds"}
+        return await self._ibmc_apply(f"ipmcset -d shutdowntimeout -v {seconds}")
+
+    # ── storage ───────────────────────────────────────────────────────────────
+
+    async def _ibmc_storage_cli(self) -> dict:
+        """RAID controllers and physical drives from the CLI.
+
+        `raid -v all` and controller 0's drives go in one session, because one
+        controller is the overwhelmingly common case and that keeps the poll to
+        a single handshake; a second controller costs a second session."""
+        outs = await self._ibmc_cli(
+            ["ipmcget -d raid -v all", "ipmcget -d pdinfo -v 0 all"], read_timeout=45)
+        if outs[0].get("error"):
+            return {}
+        ctrls = _parse_raidinfo(outs[0].get("output", ""))
+        if not ctrls:
+            return {}
+
+        drives: list[dict] = []
+
+        def _take(controller_index: int, res: dict) -> None:
+            if res.get("error"):
+                return
+            for d in _parse_pdinfo(res.get("output", "")):
+                d["controller"] = controller_index
+                drives.append(d)
+
+        _take(ctrls[0]["index"], outs[1])
+        if len(ctrls) > 1:
+            extra = await self._ibmc_cli(
+                [f"ipmcget -d pdinfo -v {c['index']} all" for c in ctrls[1:]], read_timeout=45)
+            for c, res in zip(ctrls[1:], extra):
+                _take(c["index"], res)
+
+        return {"cliControllers": ctrls, "cliDrives": drives}
+
+    async def _ibmc_locate(self, action: dict) -> dict:
+        """`ipmcset -d locate -v <ID> start|stop`. The ID is the drive's
+        pdinfo `ID`, not its slot - the two are different numbers and only the
+        former is printed."""
+        try:
+            drive_id = int(action.get("id"))
+        except (TypeError, ValueError):
+            return {"error": "The drive id must be a whole number"}
+        if drive_id < 0:
+            return {"error": "The drive id must be a whole number"}
+        on = bool(action.get("on", True))
+        r = (await self._ibmc_cli([f"ipmcset -d locate -v {drive_id} {'start' if on else 'stop'}"]))[0]
+        if r.get("error"):
+            return {"error": r["error"]}
+        err = _ibmc_set_failed(r.get("output", ""))
+        return {"error": err} if err else {"ok": True, "id": drive_id, "locating": on}
+
+    # ── logs ──────────────────────────────────────────────────────────────────
+
+    async def _ibmc_log(self, action: dict) -> dict:
+        """Fetch one log verbatim. Kept as raw text on purpose: the three logs
+        have three different layouts and any of them can change under a
+        firmware update, and a table that silently loses rows to a parser is
+        worse than the device's own words."""
+        which = str(action.get("log", "healthevents")).strip().lower()
+        cmd = self._IBMC_LOGS.get(which)
+        if not cmd:
+            return {"error": f"Unknown log: {which!r}"}
+        r = (await self._ibmc_cli([cmd], read_timeout=45))[0]
+        if r.get("error"):
+            return {"error": r["error"]}
+        return {"ok": True, "log": which, "output": r.get("output", "")}
+
+    async def _ibmc_sel_clear(self, action: dict) -> dict:
+        """`ipmcset -d sel -v clear` empties the SEL. It does NOT retire a
+        standing health alarm - those are dynamic state and re-assert within a
+        second - so this only makes new events easier to spot."""
+        r = (await self._ibmc_cli(["ipmcset -d sel -v clear"]))[0]
+        if r.get("error"):
+            return {"error": r["error"]}
+        err = _ibmc_set_failed(r.get("output", ""))
+        return {"error": err} if err else {"ok": True}
+
+    # ── console ───────────────────────────────────────────────────────────────
+
+    async def _ibmc_run_cli(self, action: dict) -> dict:
+        """The Config tab's console. Deliberately narrower than D-Link's raw
+        `ssh_command` escape hatch: this is a way to try the rest of the iBMC
+        config surface, not a shell."""
+        cmd = str(action.get("command", "")).strip()
+        if not cmd:
+            return {"error": "No command given"}
+        if self._IBMC_CLI_BANNED_RE.search(cmd):
+            return {"error": "That command contains a character that is not allowed here"}
+        if cmd.split()[0] not in self._IBMC_CLI_VERBS:
+            return {"error": "Only ipmcget and ipmcset commands can be run from here"}
+        r = (await self._ibmc_cli([cmd], read_timeout=45))[0]
+        if r.get("error"):
+            return {"error": r["error"]}
+        return {"ok": True, "command": cmd, "output": r.get("output", "")}
+
     # ── actions ───────────────────────────────────────────────────────────────
 
     _RESET_TYPES = {
@@ -976,7 +1673,29 @@ class RedfishAdapter(BaseAdapter):
             # Currently only iBMC supports JNLP via this adapter
             return await self.get_ibmc_jnlp()
 
+        # Config-tab actions. Gated on the adapter type rather than on the
+        # manufacturer we read at poll time, because an action arrives on a
+        # fresh adapter instance with no System object fetched yet.
+        if atype in self._IBMC_ACTIONS:
+            if self.adapter_type != "ibmc":
+                return {"error": f"Unsupported action for this adapter: {atype!r}"}
+            if not self._ibmc_cli_enabled():
+                return {"error": "The iBMC CLI is turned off for this device"}
+            return await self._IBMC_ACTIONS[atype](self, action)
+
         return {"error": f"Unsupported action: {atype!r}"}
+
+    _IBMC_ACTIONS = {
+        "ibmc_fan_mode":    _ibmc_fan_mode,
+        "ibmc_fan_level":   _ibmc_fan_level,
+        "ibmc_identify":    _ibmc_identify,
+        "ibmc_boot_device": _ibmc_boot_device,
+        "ibmc_shutdown_timeout": _ibmc_shutdown_timeout,
+        "ibmc_locate":      _ibmc_locate,
+        "ibmc_log":         _ibmc_log,
+        "ibmc_sel_clear":   _ibmc_sel_clear,
+        "ibmc_cli":         _ibmc_run_cli,
+    }
 
     async def get_ibmc_jnlp(self) -> dict:
         """
@@ -985,9 +1704,6 @@ class RedfishAdapter(BaseAdapter):
         For legacy login, uses a 'hybrid' approach: requests tokens via DirectKVM+IsKvmApp=1
         and injects them into the JNLP template fetched via IsKvmApp=0.
         """
-        import logging
-        logger = logging.getLogger(__name__)
-
         paths = ["/bmc/pages/remote/kvm.php", "/kvmvmm.asp", "/remoteconsole"]
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",

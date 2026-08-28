@@ -507,6 +507,15 @@ select.input option { background: var(--popover); color: var(--text); }
   display: flex; align-items: flex-start; gap: var(--s2);
 }
 .toast .icon { flex: 0 0 auto; margin-top: 1px; }
+/* Lifted clear of the pending-changes save bar when that is up. This is a
+   CLASS, not an inline style, and it has to stay one: `x-show` hides an
+   element by writing `display: none` into its style attribute, and an
+   `x-bind:style` on the same element rewrites that attribute wholesale every
+   time it re-evaluates - which silently un-hides whatever x-show had hidden.
+   The toast used to carry `:style="... ? 'bottom: 92px' : ''"` and reappeared,
+   empty, on the first device selection, then stayed for the rest of the
+   session. Never put x-show and :style on one element. */
+.toast.is-raised { bottom: 92px; }
 .toast.is-good .icon { color: var(--good); }
 .toast.is-error .icon { color: var(--critical); }
 .toast.is-warn .icon { color: var(--caution); }
@@ -567,6 +576,19 @@ select.input option { background: var(--popover); color: var(--text); }
   transition: background var(--t-hover), color var(--t-hover);
 }
 .btn-action:hover { background: var(--control-hover); color: var(--text-strong); }
+
+/* ══ Console output ═════════════════════════════════════════════════════════
+   A device's own words, printed verbatim. Monospace because the CLI aligns
+   its output in columns, dim-on-control because it is evidence rather than
+   interface, and scrolling in its own box so a long walk never widens the
+   page. */
+.cli-out {
+  margin: 0; padding: var(--s3); border-radius: var(--r-tool);
+  background: var(--control); border: var(--hairline) solid var(--line);
+  font-family: var(--font-figure); font-size: var(--text-small);
+  color: var(--text); line-height: 1.45;
+  white-space: pre; overflow: auto; max-height: 22rem;
+}
 
 /* ══ Utilities ══════════════════════════════════════════════════════════════ */
 .hairline-t { border-top: var(--hairline) solid var(--line); }

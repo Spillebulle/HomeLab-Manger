@@ -1,7 +1,29 @@
 import asyncio
 import socket
+import time
 from abc import ABC, abstractmethod
 from typing import Any
+
+
+def read_until_quiet(channel, quiet_ms: int = 600, timeout: int = 10) -> str:
+    """Read from a paramiko channel until N ms of silence or a hard timeout.
+
+    Interactive network CLIs (D-Link's DGS-3120, Huawei's iBMC) emit a
+    command's output in one or two bursts and then sit at the prompt with no
+    terminator we can match on, so "it stopped talking" is the only reliable
+    end-of-output signal."""
+    buf = ""
+    deadline = time.time() + timeout
+    last_data = time.time()
+    while time.time() < deadline:
+        if channel.recv_ready():
+            buf += channel.recv(8192).decode("utf-8", errors="replace")
+            last_data = time.time()
+        else:
+            if (time.time() - last_data) * 1000 >= quiet_ms:
+                break
+            time.sleep(0.05)
+    return buf
 
 
 # Shape of a single entry in BaseAdapter.REQUIREMENTS / a preflight result.

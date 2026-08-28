@@ -1727,8 +1727,152 @@
             <!-- ── Storage ── -->
             <template x-if="tab === 'storage'">
               <div>
-                <!-- Controllers -->
-                <template x-if="(detail.storage?.controllers ?? []).length > 0">
+                <!-- iBMC CLI storage. `ipmcget -d raid/pdinfo` carries what
+                     Redfish 1.0.2 does not: controller firmware and battery,
+                     per-drive temperature, error counts, the reason behind a
+                     bad health - and the drive id that `locate` takes. When it
+                     is present it replaces the Redfish panels below, which
+                     would otherwise show a strict subset of the same drives. -->
+                <template x-if="(detail.storage?.cliControllers ?? []).length > 0">
+                  <div class="mb-6">
+                    <h3 class="eyebrow mb-2">RAID controllers</h3>
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <template x-for="c in (detail.storage?.cliControllers ?? [])" :key="c.index">
+                        <div class="panel">
+                          <div class="panel-head">
+                            <svg class="icon icon-20 t-muted"><use href="#i-hard-drive"/></svg>
+                            <span class="title" x-text="c.name || ('Controller ' + c.index)"></span>
+                            <div class="actions">
+                              <span x-show="c.health" class="badge" :class="healthColor(c.health)"
+                                    x-text="c.health"></span>
+                            </div>
+                          </div>
+                          <div class="panel-body">
+                            <dl class="kv">
+                              <template x-if="c.type">
+                                <div class="contents">
+                                  <dt class="t-dim">Type</dt>
+                                  <dd class="t-control" x-text="c.type"></dd>
+                                </div>
+                              </template>
+                              <template x-if="c.componentName">
+                                <div class="contents">
+                                  <dt class="t-dim">Slot</dt>
+                                  <dd class="t-control" x-text="c.componentName"></dd>
+                                </div>
+                              </template>
+                              <template x-if="c.mode">
+                                <div class="contents">
+                                  <dt class="t-dim">Mode</dt>
+                                  <dd class="t-control" x-text="c.mode"></dd>
+                                </div>
+                              </template>
+                              <template x-if="c.firmware">
+                                <div class="contents">
+                                  <dt class="t-dim">Firmware</dt>
+                                  <dd class="t-control" x-text="c.firmware"></dd>
+                                </div>
+                              </template>
+                              <template x-if="c.memory">
+                                <div class="contents">
+                                  <dt class="t-dim">Cache</dt>
+                                  <dd class="t-control" x-text="c.memory"></dd>
+                                </div>
+                              </template>
+                              <template x-if="c.interface">
+                                <div class="contents">
+                                  <dt class="t-dim">Interface</dt>
+                                  <dd class="t-control" x-text="c.interface"></dd>
+                                </div>
+                              </template>
+                              <template x-if="c.bbuStatus">
+                                <div class="contents">
+                                  <dt class="t-dim">Battery</dt>
+                                  <dd class="t-control">
+                                    <span x-text="[c.bbuType, c.bbuStatus].filter(Boolean).join(' · ')"></span>
+                                    <span x-show="c.bbuHealth" class="badge ml-2"
+                                          :class="healthColor(c.bbuHealth)" x-text="c.bbuHealth"></span>
+                                  </dd>
+                                </div>
+                              </template>
+                            </dl>
+                          </div>
+                        </div>
+                      </template>
+                    </div>
+                  </div>
+                </template>
+
+                <template x-if="(detail.storage?.cliDrives ?? []).length > 0">
+                  <div class="panel mb-6">
+                    <div class="panel-head">
+                      <svg class="icon icon-20 t-muted"><use href="#i-hard-drive"/></svg>
+                      <span class="title">Physical drives</span>
+                      <span class="count" x-text="(detail.storage?.cliDrives ?? []).length"></span>
+                    </div>
+                    <div class="panel-body flush">
+                      <div class="tbl-wrap">
+                        <table class="tbl">
+                          <thead>
+                            <tr>
+                              <th>Drive</th>
+                              <th>Model</th>
+                              <th>Serial</th>
+                              <th class="num">Capacity</th>
+                              <th class="num">Temp</th>
+                              <th class="num">Errors</th>
+                              <th>State</th>
+                              <th class="text-right">Locate</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <template x-for="d in (detail.storage?.cliDrives ?? [])" :key="d.id">
+                              <tr>
+                                <td class="t-strong">
+                                  <span x-text="d.name || ('Drive ' + d.id)"></span>
+                                  <span class="t-dim" x-text="' · id ' + d.id"></span>
+                                </td>
+                                <td x-text="d.model || '–'"></td>
+                                <td class="figure t-dim" x-text="d.serial || '–'"></td>
+                                <td class="num" x-text="d.capacityGB != null ? d.capacityGB + ' GB' : '–'"></td>
+                                <td class="num"
+                                    :class="d.celsius != null && d.celsius >= 45 ? 't-caution' : ''"
+                                    x-text="d.celsius != null ? d.celsius + ' °C' : '–'"></td>
+                                <td class="num" :class="(d.mediaErrors || 0) > 0 ? 't-caution' : 't-dim'"
+                                    x-text="d.mediaErrors ?? '–'"></td>
+                                <td>
+                                  <span class="badge" :class="healthColor(d.health)" x-text="d.health || '–'"></span>
+                                  <div class="t-tiny t-caution" x-show="(d.details ?? []).length"
+                                       x-text="(d.details ?? []).join(', ')"></div>
+                                  <div class="t-tiny t-dim" x-show="d.wearout && d.wearout !== 'N/A'"
+                                       x-text="'life left ' + d.wearout"></div>
+                                </td>
+                                <td class="text-right">
+                                  <!-- The label carries the state; there is no
+                                       button rank for "active operation" and an
+                                       accent fill would read as selection. -->
+                                  <button class="btn btn-sm" @click="toggleLocate(d)">
+                                    <svg class="icon"><use :href="isLocating(d.id) ? '#i-square' : '#i-radio-tower'"/></svg>
+                                    <span x-text="isLocating(d.id) ? 'Stop' : 'Locate'"></span>
+                                  </button>
+                                </td>
+                              </tr>
+                            </template>
+                          </tbody>
+                        </table>
+                      </div>
+                      <div class="panel-body t-small t-dim">
+                        The BMC does not report which drives are being located, so this button
+                        tracks only what you pressed here — it resets on reload.
+                      </div>
+                    </div>
+                  </div>
+                </template>
+
+                <!-- Controllers (Redfish). Suppressed when the CLI list is
+                     present, which is a superset of it. -->
+                <template x-if="(detail.storage?.controllers ?? []).length > 0
+                                && !(detail.storage?.cliControllers ?? []).length">
                   <div class="mb-6">
                     <h3 class="eyebrow mb-2">Controllers</h3>
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1754,8 +1898,9 @@
                   </div>
                 </template>
 
-                <!-- Disks -->
-                <div class="panel">
+                <!-- Disks (Redfish). Same: the CLI table carries every field
+                     this one does, plus temperature, errors and locate. -->
+                <div class="panel" x-show="!(detail.storage?.cliDrives ?? []).length">
                   <div class="panel-head">
                     <svg class="icon icon-20 t-muted"><use href="#i-hard-drive"/></svg>
                     <span class="title">Disks</span>
@@ -2150,6 +2295,365 @@
 
 
 <!-- ── Console (KVM / Web) ── -->
+            <!-- iBMC Config: fan control + the ipmcget/ipmcset console. Both
+                 ride the BMC's SSH shell, because Redfish 1.0.2 on the V3
+                 generation exposes no thermal-control action at all. -->
+            <template x-if="tab === 'config'">
+              <div class="flex flex-col gap-6 max-w-4xl">
+
+                <!-- The CLI is unreachable: say what to check, show nothing else. -->
+                <template x-if="ibmcConfig && ibmcConfig?.cliAvailable === false">
+                  <div class="notice notice-critical">
+                    <svg class="icon"><use href="#i-triangle-alert"/></svg>
+                    <div>
+                      <div class="t-control t-strong">The iBMC command line did not answer.</div>
+                      <div class="t-small t-dim mt-1">
+                        Fan control runs over SSH on the BMC. Check that SSH is enabled under
+                        Configuration &rarr; Services, and that this device's SSH credentials are right.
+                      </div>
+                      <div class="t-small t-dim mt-1" x-text="ibmcConfig?.error"></div>
+                    </div>
+                  </div>
+                </template>
+
+                <template x-if="!ibmcConfig">
+                  <div class="empty">
+                    <svg class="icon icon-24"><use href="#i-sliders-horizontal"/></svg>
+                    <span>Waiting for the first read of the BMC's configuration.</span>
+                  </div>
+                </template>
+
+                <template x-if="ibmcFan">
+                  <div class="panel">
+                    <div class="panel-head">
+                      <svg class="icon icon-20 t-muted"><use href="#i-fan"/></svg>
+                      <span class="title">Fan control</span>
+                      <div class="actions">
+                        <span :class="fanModeBadge()" x-text="ibmcFan?.mode || 'unknown'"></span>
+                      </div>
+                    </div>
+                    <div class="panel-body">
+
+                      <!-- What the BMC has right now, read back from faninfo. -->
+                      <div class="tile-grid mb-5">
+                        <div class="tile">
+                          <div class="eyebrow">Mode</div>
+                          <div class="t-heading mt-1" x-text="ibmcFan?.mode || '–'"></div>
+                          <div class="tile-sub" x-show="fanTimeoutLabel()" x-text="fanTimeoutLabel()"></div>
+                        </div>
+                        <div class="tile">
+                          <div class="eyebrow">Duty</div>
+                          <div class="tile-figure" :class="ibmcFan?.level == null ? 'is-empty' : ''"
+                               x-text="ibmcFan?.level != null ? ibmcFan?.level + '%' : '–'"></div>
+                          <template x-if="ibmcFan?.level != null">
+                            <div class="rail mt-2">
+                              <div class="fill" :style="'width: ' + Math.max(0, Math.min(100, ibmcFan?.level)) + '%'"></div>
+                            </div>
+                          </template>
+                          <div class="tile-sub" x-show="ibmcFan?.mode === 'auto'">Set by the firmware</div>
+                        </div>
+                      </div>
+
+                      <!-- Manual mode has no thermal ramp. That is the whole risk
+                           of this panel, so it is stated where the choice is made. -->
+                      <div class="notice mb-4" x-show="fanForm.mode === 'manual'">
+                        <svg class="icon"><use href="#i-triangle-alert"/></svg>
+                        <div>
+                          <div class="t-control t-strong">Manual speed does not respond to heat.</div>
+                          <div class="t-small t-dim mt-1">
+                            The fans hold the duty you set no matter how hot the machine gets. The BMC's
+                            deadman timer is the safety net: when it expires the fans return to automatic.
+                            Turning it off makes the setting permanent and puts thermal management on you —
+                            watch drive and CPU temperatures under load before relying on it.
+                          </div>
+                        </div>
+                      </div>
+
+                      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div>
+                          <label class="field-label">Mode</label>
+                          <div class="segmented">
+                            <button @click="fanForm.mode = 'auto'; fanForm.dirty = true"
+                                    :class="fanForm.mode === 'auto' ? 'is-selected' : ''">Automatic</button>
+                            <button @click="fanForm.mode = 'manual'; fanForm.dirty = true"
+                                    :class="fanForm.mode === 'manual' ? 'is-selected' : ''">Manual</button>
+                          </div>
+                          <div class="field-hint">
+                            Automatic hands speed back to the firmware's temperature curve.
+                          </div>
+                        </div>
+
+                        <div x-show="fanForm.mode === 'manual'">
+                          <label class="field-label">Duty</label>
+                          <div class="field-row">
+                            <input type="number" min="10" max="100" step="5" class="input"
+                                   x-model.number="fanForm.level" @input="fanForm.dirty = true">
+                            <span class="t-small t-dim">percent</span>
+                          </div>
+                          <div class="field-hint">
+                            30% is known good on a 5288 V3 at a 22 °C inlet. Lower is untested —
+                            static pressure falls with the square of duty, so airflow through a full
+                            drive cage collapses faster than the number suggests.
+                          </div>
+                        </div>
+                      </div>
+
+                      <div class="mt-4" x-show="fanForm.mode === 'manual'">
+                        <label class="field-label">Revert to automatic after</label>
+                        <div class="field-row">
+                          <div class="segmented">
+                            <button @click="fanForm.permanent = true; fanForm.dirty = true"
+                                    :class="fanForm.permanent ? 'is-selected' : ''">Never</button>
+                            <button @click="fanForm.permanent = false; fanForm.dirty = true"
+                                    :class="!fanForm.permanent ? 'is-selected' : ''">A set time</button>
+                          </div>
+                          <template x-if="!fanForm.permanent">
+                            <input type="number" min="1" max="1440" x-model.number="fanForm.minutes"
+                                   @input="fanForm.dirty = true" class="input">
+                          </template>
+                          <span class="t-small t-dim" x-show="!fanForm.permanent">minutes</span>
+                        </div>
+                        <div class="field-hint">
+                          A timed setting is the safe way to try a speed: if the machine gets too hot
+                          while you are not watching, the fans come back on their own.
+                        </div>
+                      </div>
+
+                      <div class="flex items-center gap-3 mt-5">
+                        <button class="btn btn-primary" :disabled="fanForm.busy" @click="applyFanConfig()">
+                          <template x-if="fanForm.busy">
+                            <span class="inline-flex items-center gap-2">
+                              <svg class="icon spinner"><use href="#i-loader-circle"/></svg>Applying
+                            </span>
+                          </template>
+                          <template x-if="!fanForm.busy">
+                            <span class="inline-flex items-center gap-2">
+                              <svg class="icon"><use href="#i-fan"/></svg>Apply
+                            </span>
+                          </template>
+                        </button>
+                        <button class="btn btn-ghost" x-show="fanForm.dirty"
+                                @click="fanForm.dirty = false; syncIbmcForms()">Discard</button>
+                        <span class="t-small t-dim">
+                          The setting is runtime state on the BMC — a reset, a firmware update or a power
+                          cut returns the fans to automatic.
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </template>
+
+                <!-- Chassis: the identify LED and the one-shot boot override.
+                     Both are `ipmcset` verbs the BMC offers alongside the fans,
+                     and neither has a Redfish equivalent on this firmware. -->
+                <template x-if="ibmcConfig && ibmcConfig?.cliAvailable">
+                  <div class="panel">
+                    <div class="panel-head">
+                      <svg class="icon icon-20 t-muted"><use href="#i-server"/></svg>
+                      <span class="title">Chassis</span>
+                    </div>
+                    <div class="panel-body">
+                      <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+
+                        <div>
+                          <label class="field-label">Identify LED</label>
+                          <div class="flex items-center gap-2 mb-2">
+                            <span class="badge" :class="uidIsOn ? 'badge-accent' : ''"
+                                  x-text="ibmcUid?.state || 'unknown'"></span>
+                            <span class="t-small t-dim" x-show="ibmcUid?.color"
+                                  x-text="(ibmcUid?.color || '').toLowerCase()"></span>
+                          </div>
+                          <div class="field-row">
+                            <input type="number" min="1" max="255" class="input"
+                                   x-model.number="chassis.identifySeconds">
+                            <button class="btn" :disabled="chassis.busyUid"
+                                    @click="applyIdentify(chassis.identifySeconds)">
+                              <svg class="icon"><use href="#i-radio-tower"/></svg>Blink
+                            </button>
+                          </div>
+                          <div class="flex gap-2 mt-2">
+                            <button class="btn" :disabled="chassis.busyUid"
+                                    @click="applyIdentify('force')">Leave on</button>
+                            <button class="btn" :disabled="chassis.busyUid"
+                                    @click="applyIdentify(0)">Turn off</button>
+                          </div>
+                          <div class="field-hint">
+                            Blinks for up to 255 seconds so you can find the machine in the rack.
+                            "Leave on" holds it with no timer.
+                          </div>
+                        </div>
+
+                        <div>
+                          <label class="field-label">Next boot</label>
+                          <div class="flex items-center gap-2 mb-2">
+                            <span class="t-small t-dim">Currently</span>
+                            <span class="t-control t-strong" x-text="ibmcBootNow || 'unknown'"></span>
+                          </div>
+                          <div class="field-row">
+                            <select class="input" x-model="chassis.boot">
+                              <template x-for="o in bootOptions" :key="o.value">
+                                <option :value="o.value" x-text="o.label"></option>
+                              </template>
+                            </select>
+                            <button class="btn" :disabled="chassis.busyBoot" @click="applyBootDevice()">
+                              <svg class="icon"><use href="#i-check"/></svg>Set
+                            </button>
+                          </div>
+                          <div class="field-hint">
+                            An override the BIOS consumes on the next boot. "No override" clears it.
+                          </div>
+                        </div>
+
+                      </div>
+                    </div>
+                  </div>
+                </template>
+
+                <!-- How long the BMC waits for the OS to stop before pulling
+                     power. This is the assumption a UPS `graceful_shutdown`
+                     rule rests on, which is why it is worth surfacing here
+                     rather than leaving it to the console. -->
+                <template x-if="ibmcShutdownTo">
+                  <div class="panel">
+                    <div class="panel-head">
+                      <svg class="icon icon-20 t-muted"><use href="#i-power"/></svg>
+                      <span class="title">Graceful shutdown</span>
+                      <div class="actions">
+                        <span class="badge" :class="ibmcShutdownTo?.enabled ? 'badge-good' : ''"
+                              x-text="ibmcShutdownTo?.enabled
+                                ? ((ibmcShutdownTo?.seconds ?? '?') + ' s') : 'off'"></span>
+                      </div>
+                    </div>
+                    <div class="panel-body">
+                      <label class="field-label">Force the power off after</label>
+                      <div class="field-row">
+                        <div class="segmented">
+                          <button @click="shutdownTo.enabled = false; shutdownTo.dirty = true"
+                                  :class="!shutdownTo.enabled ? 'is-selected' : ''">Never</button>
+                          <button @click="shutdownTo.enabled = true; shutdownTo.dirty = true"
+                                  :class="shutdownTo.enabled ? 'is-selected' : ''">A set time</button>
+                        </div>
+                        <template x-if="shutdownTo.enabled">
+                          <input type="number" min="10" max="6000" class="input"
+                                 x-model.number="shutdownTo.seconds" @input="shutdownTo.dirty = true">
+                        </template>
+                        <span class="t-small t-dim" x-show="shutdownTo.enabled">seconds</span>
+                        <button class="btn ml-auto" :disabled="shutdownTo.busy"
+                                @click="applyShutdownTimeout()">
+                          <svg class="icon"><use href="#i-check"/></svg>Apply
+                        </button>
+                      </div>
+                      <div class="field-hint">
+                        With this off, a shutdown that hangs never completes. Your UPS plan's
+                        "Graceful shutdown" rules assume the machine actually reaches power-off,
+                        so a timeout inside the battery runtime is the safer setting. Range is
+                        10 to 6000 seconds.
+                      </div>
+                    </div>
+                  </div>
+                </template>
+
+                <!-- The rest of the iBMC config surface, one command at a time.
+                     Deliberately narrower than a shell: ipmcget and ipmcset only. -->
+                <template x-if="ibmcConfig && ibmcConfig?.cliAvailable">
+                  <div class="panel">
+                    <div class="panel-head">
+                      <svg class="icon icon-20 t-muted"><use href="#i-code"/></svg>
+                      <span class="title">BMC command line</span>
+                    </div>
+                    <div class="panel-body">
+                      <p class="t-small t-dim mb-3 max-w-prose">
+                        Runs one <span class="figure">ipmcget</span> or <span class="figure">ipmcset</span>
+                        command in the BMC's shell. Everything the iBMC can report or configure is reachable
+                        from here — <span class="figure">ipmcget -d healthevents</span> for active alarms,
+                        <span class="figure">ipmcget -d temp</span> for the full sensor list.
+                      </p>
+                      <div class="field-row">
+                        <input class="input" x-model="ibmcCli.command" @keydown.enter="runIbmcCli()"
+                               placeholder="ipmcget -d faninfo" spellcheck="false">
+                        <button class="btn" :disabled="ibmcCli.busy || !ibmcCli.command" @click="runIbmcCli()">
+                          <template x-if="ibmcCli.busy">
+                            <span class="inline-flex items-center gap-2">
+                              <svg class="icon spinner"><use href="#i-loader-circle"/></svg>Running
+                            </span>
+                          </template>
+                          <template x-if="!ibmcCli.busy">
+                            <span class="inline-flex items-center gap-2">
+                              <svg class="icon"><use href="#i-play"/></svg>Run
+                            </span>
+                          </template>
+                        </button>
+                      </div>
+                      <div class="field-error" x-show="ibmcCli.error" x-text="ibmcCli.error"></div>
+                      <pre class="cli-out mt-3" x-show="ibmcCli.output" x-text="ibmcCli.output"></pre>
+                    </div>
+                  </div>
+                </template>
+
+              </div>
+            </template>
+
+            <!-- iBMC logs. Fetched on demand rather than polled: they grow
+                 without bound and nothing else in the UI reacts to them, so an
+                 SSH session a minute for them would be waste. Shown verbatim -
+                 the three logs have three layouts, any of which can change
+                 under a firmware update, and a table that silently loses rows
+                 to a parser is worse than the device's own words. -->
+            <template x-if="tab === 'logs'">
+              <div class="max-w-4xl"
+                   x-init="$nextTick(() => { if (!ibmcLog.output && !ibmcLog.error) loadIbmcLog() })">
+                <div class="panel">
+                  <div class="panel-head">
+                    <svg class="icon icon-20 t-muted"><use href="#i-history"/></svg>
+                    <span class="title">BMC logs</span>
+                    <div class="actions">
+                      <button class="btn" :disabled="ibmcLog.busy" @click="loadIbmcLog()">
+                        <template x-if="ibmcLog.busy">
+                          <span class="inline-flex items-center gap-2">
+                            <svg class="icon spinner"><use href="#i-loader-circle"/></svg>Fetching
+                          </span>
+                        </template>
+                        <template x-if="!ibmcLog.busy">
+                          <span class="inline-flex items-center gap-2">
+                            <svg class="icon"><use href="#i-refresh-cw"/></svg>Refresh
+                          </span>
+                        </template>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="panel-body">
+                    <div class="flex items-center gap-3 mb-3">
+                      <div class="segmented">
+                        <template x-for="l in ibmcLogs" :key="l.id">
+                          <button @click="loadIbmcLog(l.id)"
+                                  :class="ibmcLog.which === l.id ? 'is-selected' : ''"
+                                  x-text="l.label"></button>
+                        </template>
+                      </div>
+                      <button class="btn btn-danger ml-auto" x-show="ibmcLog.which === 'sel'"
+                              :disabled="ibmcLog.busy" @click="clearIbmcSel()">
+                        <svg class="icon"><use href="#i-trash-2"/></svg>Clear the log
+                      </button>
+                    </div>
+                    <div class="field-error" x-show="ibmcLog.error" x-text="ibmcLog.error"></div>
+                    <div class="empty" x-show="ibmcLog.busy">
+                      <svg class="icon icon-24 spinner"><use href="#i-loader-circle"/></svg>
+                      <span>Reading the log off the BMC. This opens an SSH session, so it takes a moment.</span>
+                    </div>
+                    <pre class="cli-out" x-show="ibmcLog.output && !ibmcLog.busy" x-text="ibmcLog.output"></pre>
+                    <div class="empty" x-show="!ibmcLog.output && !ibmcLog.error && !ibmcLog.busy">
+                      <svg class="icon icon-24"><use href="#i-history"/></svg>
+                      <span>Nothing fetched yet. Refresh to read the log off the BMC.</span>
+                    </div>
+                    <div class="t-small t-dim mt-3" x-show="ibmcLog.which === 'healthevents'">
+                      Alarms here are live state, not history. Clearing the event log does not
+                      retire one — it re-asserts within a second.
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </template>
+
             <template x-if="tab === 'kvm'">
               <div class="max-w-2xl flex flex-col gap-4">
 
@@ -2504,6 +3008,44 @@
                 </div>
               </template>
             </div>
+
+            <!-- iBMC only: the Config tab's fan control runs over the BMC's
+                 ipmcget/ipmcset shell, which Redfish 1.0.2 has no equivalent for. -->
+            <template x-if="form.adapter_type === 'ibmc'">
+              <div class="space-y-3">
+                <div class="eyebrow">BMC command line (SSH)</div>
+                <div class="grid grid-cols-2 gap-3">
+                  <div>
+                    <label class="field-label">SSH username</label>
+                    <input x-model="form.credentials.ssh_username" class="input"
+                           placeholder="same as above">
+                  </div>
+                  <div>
+                    <label class="field-label">SSH password</label>
+                    <input x-model="form.credentials.ssh_password" type="password" class="input"
+                           :placeholder="editingDevice ? '••••••••' : 'same as above'">
+                    <div class="field-hint" x-show="editingDevice">Unchanged, leave blank to keep.</div>
+                  </div>
+                </div>
+                <div class="grid grid-cols-2 gap-3">
+                  <div>
+                    <label class="field-label">SSH port</label>
+                    <input x-model="form.credentials.ssh_port" class="input" placeholder="22">
+                  </div>
+                  <div>
+                    <label class="field-label">Command line</label>
+                    <div class="field-row">
+                      <input type="checkbox" class="toggle" x-model="form.credentials.ibmc_cli">
+                      <span class="t-small t-dim">Enabled</span>
+                    </div>
+                    <div class="field-hint">
+                      Turn this off if SSH is disabled on the BMC — it drops the Config tab and
+                      saves a connect timeout on every poll.
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </template>
           </div>
         </template>
 
@@ -3494,8 +4036,8 @@
   <!-- ── Toast ─────────────────────────────────────────────────────────────── -->
   <div x-show="toast" x-transition
        class="toast"
-       :class="toast?.type === 'error' ? 'is-error' : toast?.type === 'warning' ? '' : 'is-good'"
-       :style="pendingChangeCount > 0 ? 'bottom: 92px' : ''">
+       :class="[toast?.type === 'error' ? 'is-error' : toast?.type === 'warning' ? '' : 'is-good',
+                pendingChangeCount > 0 ? 'is-raised' : '']">
     <svg class="icon" x-show="toast?.type === 'error'"><use href="#i-circle-x"/></svg>
     <svg class="icon t-caution" x-show="toast?.type === 'warning'"><use href="#i-triangle-alert"/></svg>
     <svg class="icon" x-show="toast?.type !== 'error' && toast?.type !== 'warning'"><use href="#i-circle-check"/></svg>
@@ -3582,6 +4124,20 @@
       // Custom range (Grafana-style). When active, from/to (datetime-local
       // strings) drive the window instead of upsRangeHours.
       upsCustom: { active: false, from: '', to: '' },
+
+      // ── iBMC Config tab ───────────────────────────────────────────────────
+      // fanForm is the pending edit; detail.config.fan is what the BMC has.
+      // They are separate so the form doesn't jump under the user's hand when
+      // a poll lands mid-edit - syncFanForm() only adopts the device's values
+      // while the form is untouched.
+      fanForm: { mode: 'auto', level: 40, permanent: true, minutes: 15, busy: false, dirty: false },
+      chassis: { boot: '0', identifySeconds: 60, busyUid: false, busyBoot: false },
+      shutdownTo: { enabled: false, seconds: 600, busy: false, dirty: false },
+      // The BMC does not report which drives are being located, so this is
+      // only what was pressed in this session - hence the caveat under the table.
+      locating: {},
+      ibmcLog: { which: 'healthevents', output: '', error: '', busy: false },
+      ibmcCli: { command: 'ipmcget -d faninfo', output: '', error: '', busy: false },
 
       // ── UPS shutdown plan ─────────────────────────────────────────────────
       shutdownRules:   [],
@@ -4684,6 +5240,7 @@
           const data = await r.json();
           if (token !== this._detailToken) return;   // superseded
           this.detail = data;
+          this.syncIbmcForms();
         } catch(e) {
           if (token === this._detailToken) this.showToast('Failed to load device data', 'error');
         } finally {
@@ -4699,6 +5256,13 @@
         this.tab = 'overview';
         this.detail = {};
         this.pendingVlanChanges = {};
+        this.fanForm.dirty = false;
+        this.shutdownTo.dirty = false;
+        this.locating = {};
+        this.ibmcCli.output = '';
+        this.ibmcCli.error = '';
+        this.ibmcLog.output = '';
+        this.ibmcLog.error = '';
         await this.loadDetail(id);
       },
 
@@ -4723,6 +5287,225 @@
           this.showToast('Refreshed');
         } finally {
           this.loading = false;
+        }
+      },
+
+      // ── iBMC Config + Logs tabs ───────────────────────────────────────────
+      get ibmcConfig()  { return this.detail.config ?? null; },
+      get ibmcFan()     { return this.detail.config?.fan ?? null; },
+      get ibmcUid()     { return this.detail.config?.uid ?? null; },
+      get ibmcBootNow() { return this.detail.config?.bootDevice ?? null; },
+      get ibmcShutdownTo() { return this.detail.config?.shutdownTimeout ?? null; },
+
+      // Every iBMC setter answers with the whole config read back in the same
+      // session, so one helper handles the reply for all of them: adopt the
+      // read-back either way, then report. The config comes back even when the
+      // command failed, so the panels never disagree with the BMC.
+      _takeIbmcResult(data, okMessage) {
+        if (data.config) {
+          this.detail = { ...this.detail, config: data.config };
+          this.fanForm.dirty = false;
+          this.shutdownTo.dirty = false;
+          this.syncIbmcForms();
+        }
+        if (data.error) { this.showToast(data.error, 'error'); return false; }
+        if (okMessage) this.showToast(okMessage);
+        return true;
+      },
+
+      async _ibmcAction(body) {
+        const r = await fetch(`/api/devices/${this.selectedId}/action`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        return await r.json();
+      },
+
+      // ── fan ───────────────────────────────────────────────────────────────
+      // iBMC resolves a timeout of 0 to UINT32_MAX (~136 years), which is how
+      // a manual setting is made to survive. Anything near that ceiling is
+      // "permanent" as far as the reader is concerned.
+      _fanPermanent(sec) { return sec != null && sec >= 4000000000; },
+
+      fanModeBadge() {
+        const fan = this.ibmcFan;
+        if (!fan?.mode) return 'badge';
+        if (fan.mode === 'auto') return 'badge badge-good';
+        // Manual on a deadman timer reverts on its own, which is a different
+        // thing from manual for keeps - say so in the colour.
+        return this._fanPermanent(fan.timeoutSec) ? 'badge badge-caution' : 'badge';
+      },
+
+      fanTimeoutLabel() {
+        const sec = this.ibmcFan?.timeoutSec;
+        if (sec == null) return null;
+        if (this._fanPermanent(sec)) return 'no timeout';
+        if (sec < 90) return sec + ' s left';
+        return Math.round(sec / 60) + ' min left';
+      },
+
+      // Adopt the device's current state into every iBMC form, but never over
+      // an edit in progress - a poll lands every minute and would otherwise
+      // undo what the user just typed.
+      syncIbmcForms() {
+        this.syncFanForm();
+        const st = this.ibmcShutdownTo;
+        if (st && !this.shutdownTo.dirty && !this.shutdownTo.busy) {
+          this.shutdownTo.enabled = !!st.enabled;
+          if (st.seconds != null) this.shutdownTo.seconds = st.seconds;
+        }
+      },
+
+      syncFanForm() {
+        const fan = this.ibmcFan;
+        if (!fan || this.fanForm.dirty || this.fanForm.busy) return;
+        this.fanForm.mode = fan.mode || 'auto';
+        if (fan.level != null) this.fanForm.level = fan.level;
+        if (fan.timeoutSec != null) {
+          this.fanForm.permanent = this._fanPermanent(fan.timeoutSec);
+          if (!this.fanForm.permanent) this.fanForm.minutes = Math.max(1, Math.round(fan.timeoutSec / 60));
+        }
+      },
+
+      async applyFanConfig() {
+        const f = this.fanForm;
+        const body = f.mode === 'auto'
+          ? { type: 'ibmc_fan_mode', mode: 'auto' }
+          : { type: 'ibmc_fan_mode', mode: 'manual', level: Number(f.level),
+              // 0 is the permanent form; the backend refuses to send the bare
+              // command, which would mean 30 seconds.
+              timeout: f.permanent ? 0 : Math.max(1, Number(f.minutes)) * 60 };
+        f.busy = true;
+        try {
+          const data = await this._ibmcAction(body);
+          this._takeIbmcResult(data, f.mode === 'auto'
+            ? 'Fans back on automatic control' : 'Fan speed applied');
+        } finally {
+          f.busy = false;
+        }
+      },
+
+      // ── chassis: UID LED + boot override ──────────────────────────────────
+      get uidIsOn() {
+        const s = (this.ibmcUid?.state || '').toUpperCase();
+        return s === 'ON' || s === 'BLINKING';
+      },
+
+      // `ipmcset -d identify -v <0-255 | force>`: 0 is off, `force` is on with
+      // no timer, anything between is a countdown in seconds.
+      async applyIdentify(value) {
+        this.chassis.busyUid = true;
+        try {
+          const data = await this._ibmcAction({ type: 'ibmc_identify', value });
+          this._takeIbmcResult(data, value === 0 ? 'Identify LED off' : 'Identify LED on');
+        } finally {
+          this.chassis.busyUid = false;
+        }
+      },
+
+      bootOptions: [
+        { value: '0',   label: 'No override' },
+        { value: '1',   label: 'PXE' },
+        { value: '2',   label: 'Hard drive' },
+        { value: '5',   label: 'CD / DVD' },
+        { value: '6',   label: 'BIOS setup' },
+        { value: '0xF', label: 'Removable media' },
+      ],
+
+      async applyBootDevice() {
+        this.chassis.busyBoot = true;
+        try {
+          const data = await this._ibmcAction({ type: 'ibmc_boot_device', option: this.chassis.boot });
+          this._takeIbmcResult(data, 'Boot override applied');
+        } finally {
+          this.chassis.busyBoot = false;
+        }
+      },
+
+      // How long the BMC waits for a graceful shutdown before pulling power.
+      // 0 turns the timeout off; anything else must be 10-6000 s.
+      async applyShutdownTimeout() {
+        const s = this.shutdownTo;
+        const seconds = s.enabled ? Math.max(10, Math.min(6000, Number(s.seconds) || 10)) : 0;
+        s.busy = true;
+        try {
+          const data = await this._ibmcAction({ type: 'ibmc_shutdown_timeout', seconds });
+          this._takeIbmcResult(data, seconds
+            ? `Graceful shutdown timeout set to ${seconds} s` : 'Graceful shutdown timeout off');
+        } finally {
+          s.busy = false;
+        }
+      },
+
+      // ── storage: per-drive locate ─────────────────────────────────────────
+      isLocating(id) { return !!this.locating[id]; },
+
+      async toggleLocate(d) {
+        // `ipmcset -d locate` takes the drive's pdinfo id, which is not its
+        // slot number - the two differ and only the id is printed.
+        const on = !this.isLocating(d.id);
+        const data = await this._ibmcAction({ type: 'ibmc_locate', id: d.id, on });
+        if (data.error) { this.showToast(data.error, 'error'); return; }
+        this.locating = { ...this.locating, [d.id]: on };
+        const label = d.name || ('drive ' + d.id);
+        this.showToast(on ? `Locating ${label}` : `Stopped locating ${label}`);
+      },
+
+      // ── logs ──────────────────────────────────────────────────────────────
+      // Fetched on demand, not polled: these grow without bound and nothing in
+      // the UI reacts to them, so an SSH session a minute for them is waste.
+      ibmcLogs: [
+        { id: 'healthevents', label: 'Active alarms' },
+        { id: 'sel',          label: 'Event log' },
+        { id: 'operatelog',   label: 'Operation log' },
+      ],
+
+      async loadIbmcLog(which) {
+        if (which) this.ibmcLog.which = which;
+        this.ibmcLog.busy = true;
+        this.ibmcLog.error = '';
+        try {
+          const data = await this._ibmcAction({ type: 'ibmc_log', log: this.ibmcLog.which });
+          if (data.error) { this.ibmcLog.error = data.error; this.ibmcLog.output = ''; }
+          else            { this.ibmcLog.output = data.output || '(the log is empty)'; }
+        } catch (e) {
+          this.ibmcLog.error = String(e);
+        } finally {
+          this.ibmcLog.busy = false;
+        }
+      },
+
+      async clearIbmcSel() {
+        // Worth a confirm: the log is the only record of what the machine did,
+        // and clearing it is not reversible.
+        if (!confirm('Clear the event log on this BMC? This cannot be undone, and it will '
+                     + 'not retire a standing alarm.')) return;
+        this.ibmcLog.busy = true;
+        try {
+          const data = await this._ibmcAction({ type: 'ibmc_sel_clear' });
+          if (data.error) { this.showToast(data.error, 'error'); return; }
+          this.showToast('Event log cleared');
+          await this.loadIbmcLog('sel');
+        } finally {
+          this.ibmcLog.busy = false;
+        }
+      },
+
+      // ── console ───────────────────────────────────────────────────────────
+      async runIbmcCli() {
+        const cmd = (this.ibmcCli.command || '').trim();
+        if (!cmd) return;
+        this.ibmcCli.busy = true;
+        this.ibmcCli.error = '';
+        try {
+          const data = await this._ibmcAction({ type: 'ibmc_cli', command: cmd });
+          if (data.error) { this.ibmcCli.error = data.error; this.ibmcCli.output = ''; }
+          else            { this.ibmcCli.output = data.output || '(no output)'; }
+        } catch (e) {
+          this.ibmcCli.error = String(e);
+        } finally {
+          this.ibmcCli.busy = false;
         }
       },
 
@@ -5251,6 +6034,7 @@
             ssh_username: '', ssh_password: '', ssh_port: 22,
             username: '', password: '', port: 443, system_id: '1',
             usb_vid: '', usb_pid: '', nominal_real_power: '',
+            ibmc_cli: true,
           },
           notes: '',
           poll_interval: '',
@@ -5280,6 +6064,11 @@
             const r = await fetch(`/api/devices/${d.id}/credentials`);
             if (r.ok) creds = await r.json();
           } catch (e) { /* fall back to empty; user just retypes everything */ }
+          // Devices saved before the Config tab existed carry no ibmc_cli key.
+          // The backend reads a missing key as "on"; seed the same default here
+          // so the checkbox doesn't render unticked and then save a false that
+          // silently drops the tab.
+          if (d.adapter_type === 'ibmc' && creds.ibmc_cli === undefined) creds.ibmc_cli = true;
           // Two-stage form assignment to dodge the Alpine x-model + x-for
           // race. The adapter <select> has its options rendered by a
           // <template x-for> that depends on form.device_type. When form is
@@ -5507,6 +6296,13 @@
           // Enable the KVM/Console tab for Cisco (legacy + Redfish) and Huawei
           if (['cimc', 'cimc_redfish', 'ibmc'].includes(this.selectedDevice?.adapter_type)) {
             tabs.push({ id: 'kvm', label: 'Console', icon: 'i-monitor' });
+          }
+          // Config and Logs are iBMC only: Redfish 1.0.2 has no thermal-control
+          // action and no log service, so both come from the ipmcget/ipmcset
+          // shell.
+          if (this.selectedDevice?.adapter_type === 'ibmc') {
+            tabs.push({ id: 'config', label: 'Config', icon: 'i-sliders-horizontal' });
+            tabs.push({ id: 'logs',   label: 'Logs',   icon: 'i-history' });
           }
           tabs.push(notif);
           return tabs;
@@ -5930,7 +6726,8 @@
         // health should look like. For a health rendered as text, use
         // healthInk() instead: a badge modifier on bare text sets no padding.
         return { OK:'badge-good', Good:'badge-good', Normal:'badge-good',
-                 Warning:'badge-caution', Critical:'badge-critical', operational:'badge-good',
+                 Warning:'badge-caution', Abnormal:'badge-critical',
+                 Critical:'badge-critical', operational:'badge-good',
                  on:'badge-good', operable:'badge-good' }[h] || '';
       },
 

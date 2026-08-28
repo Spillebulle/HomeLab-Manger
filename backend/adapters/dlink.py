@@ -9,6 +9,7 @@ import logging
 import re
 import time
 from typing import Any
+from .base import read_until_quiet
 from .snmp import SNMPAdapter, _walk, _safe_int
 
 logger = logging.getLogger(__name__)
@@ -59,22 +60,10 @@ def _last(oid: str) -> str:
     return oid.rsplit(".", 1)[-1]
 
 
-def _read_quiet(channel, quiet_ms: int = 600, timeout: int = 10) -> str:
-    """Read from a paramiko channel until N ms of silence or hard timeout.
-    DGS-3120 emits each command's output in one or two bursts followed by the
-    prompt; once it stops producing data we're at the prompt."""
-    buf = ""
-    deadline = time.time() + timeout
-    last_data = time.time()
-    while time.time() < deadline:
-        if channel.recv_ready():
-            buf += channel.recv(8192).decode("utf-8", errors="replace")
-            last_data = time.time()
-        else:
-            if (time.time() - last_data) * 1000 >= quiet_ms:
-                break
-            time.sleep(0.05)
-    return buf
+# DGS-3120 emits each command's output in one or two bursts followed by the
+# prompt; once it stops producing data we're at the prompt. Shared with the
+# iBMC CLI path - see base.read_until_quiet.
+_read_quiet = read_until_quiet
 
 
 class DLinkAdapter(SNMPAdapter):
