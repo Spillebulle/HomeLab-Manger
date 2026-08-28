@@ -26,6 +26,51 @@ def read_until_quiet(channel, quiet_ms: int = 600, timeout: int = 10) -> str:
     return buf
 
 
+
+
+def read_until_prompt(channel, prompt_re, timeout: int = 20,
+                      quiet_ms: int = 700, require_prompt: bool = False) -> str:
+    """Read a command's reply from a paramiko channel, ending at the prompt.
+
+    This is `read_until_quiet` with the two things that a slow CLI needs.
+
+    First, **an empty capture is never returned on the quiet window alone.**
+    `read_until_quiet` arms its silence timer the moment it is called, so a
+    device that takes longer than the window to *begin* answering hands back an
+    empty string - and every later command reads the previous one's reply. On a
+    Huawei iBMC that shifted a four-command session by one and left every
+    parsed field null. Here the silence rule only applies once something has
+    actually arrived; before that we wait out the full timeout.
+
+    Second, it stops as soon as the prompt is back, so a reply that arrives in
+    several bursts does not pay the quiet window at the end of every command.
+
+    `require_prompt` disables the silence rule outright, and callers that have
+    already seen this device's prompt should set it. A PTY echoes the command
+    the instant it is sent, which counts as "something has arrived" and re-opens
+    the very hole the first rule closes - the reply is still seconds away, the
+    window expires against the echo alone, and the capture is the echo and
+    nothing else. With the prompt known, the prompt is the only honest
+    terminator; the hard timeout remains the backstop. The silence rule stays
+    for the case where the prompt was never recognised."""
+    buf = ""
+    deadline = time.time() + timeout
+    last_data = time.time()
+    while time.time() < deadline:
+        if channel.recv_ready():
+            buf += channel.recv(8192).decode("utf-8", errors="replace")
+            last_data = time.time()
+            # Only the tail can hold the prompt, and a big capture is not worth
+            # re-scanning in full on every chunk.
+            if prompt_re.search(buf[-256:]):
+                return buf
+        elif buf and not require_prompt and (time.time() - last_data) * 1000 >= quiet_ms:
+            break
+        else:
+            time.sleep(0.05)
+    return buf
+
+
 # Shape of a single entry in BaseAdapter.REQUIREMENTS / a preflight result.
 # Keep this informal - duck-typed dicts are easier to render in the SPA than
 # Pydantic models, and the data crosses the wire as JSON anyway.

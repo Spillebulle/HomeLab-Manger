@@ -12,7 +12,7 @@ import re
 import time
 from typing import Any
 import httpx
-from .base import BaseAdapter, read_until_quiet
+from .base import BaseAdapter, read_until_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -90,23 +90,41 @@ def _ibmc_set_failed(output: str) -> str | None:
     return text.split("\n")[0].strip()
 
 
+# The iBMC shell prompt, e.g. `iBMC:/->`. Anchored at the end of the capture it
+# says "the command is finished"; unanchored it identifies a prompt to strip out
+# of a line. Specific enough (name, colon, path, arrow) that a line of output
+# will not be mistaken for one.
+_IBMC_PROMPT_END_RE = re.compile(r"[\w.\-]*:[^\s]*->\s*$")
+_IBMC_PROMPT_ANY_RE = re.compile(r"[\w.\-]*:[^\s]*->")
+
+
 def _strip_cli_noise(raw: str, command: str) -> str:
-    """Drop the echoed command line and the redrawn prompt from a shell
-    capture, so the console shows the output and nothing else.
+    """Drop the echoed command and every prompt from a shell capture, so the
+    console shows the output and nothing else.
 
     Line endings are normalised first, and bare CR counts as a break: a PTY
     capture from this firmware can arrive CRLF, LF or CR-only, and stripping CR
     the way the D-Link path does would fuse a CR-only capture into one line -
-    which defeats the end-of-line guards in the parsers above."""
+    which defeats the end-of-line guards in the parsers above.
+
+    Prompts are removed wherever they appear, not just on the last line: the
+    echo often arrives glued to the prompt that preceded it
+    (`iBMC:/->ipmcget -d faninfo`), and a capture can carry more than one."""
     text = (raw or "").replace("\r\n", "\n").replace("\r", "\n")
-    lines = text.split("\n")
-    if lines and command.strip() and command.strip() in lines[0]:
-        lines = lines[1:]
-    while lines and not lines[-1].strip():
-        lines.pop()
-    if lines and lines[-1].rstrip().endswith(("->", "#", "$", ">")):
-        lines.pop()
-    return "\n".join(lines).strip("\n")
+    cmd = command.strip()
+    kept: list[str] = []
+    for line in text.split("\n"):
+        bare = _IBMC_PROMPT_ANY_RE.sub("", line).strip()
+        if cmd and bare == cmd:
+            continue                                        # the echoed command
+        if not bare and _IBMC_PROMPT_ANY_RE.search(line):
+            continue                                        # a bare prompt
+        kept.append(line)
+    while kept and not kept[0].strip():
+        kept.pop(0)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    return "\n".join(kept)
 
 
 def _parse_faninfo(text: str) -> dict:
@@ -1374,13 +1392,24 @@ class RedfishAdapter(BaseAdapter):
                 # iBMC is an interactive restricted shell - exec_command is not
                 # available on it, so drive a PTY the way we do the D-Link.
                 channel = client.invoke_shell(term="vt100", width=200, height=2000)
-                time.sleep(1.0)
-                read_until_quiet(channel, quiet_ms=400, timeout=6)  # banner
+                # Drain the banner, then send a bare newline and wait for the
+                # prompt to come back. That both proves the shell is ready and
+                # absorbs a first command that would otherwise be swallowed.
+                read_until_prompt(channel, _IBMC_PROMPT_END_RE, timeout=10, quiet_ms=500)
+                channel.send("\n")
+                primed = read_until_prompt(channel, _IBMC_PROMPT_END_RE,
+                                           timeout=10, quiet_ms=500)
+                # If the priming newline brought the prompt back we know what this
+                # device's prompt looks like, and can wait for it rather than for
+                # silence. If it did not, the silence fallback stays in play.
+                seen = bool(_IBMC_PROMPT_END_RE.search(primed[-256:]))
 
                 out: list[dict] = []
                 for cmd in commands:
                     channel.send(cmd + "\n")
-                    raw = read_until_quiet(channel, quiet_ms=700, timeout=read_timeout)
+                    raw = read_until_prompt(channel, _IBMC_PROMPT_END_RE,
+                                            timeout=read_timeout, quiet_ms=700,
+                                            require_prompt=seen)
                     # A long log can stop at a pager instead of the prompt.
                     # Feed it spaces until it runs out - bounded, so a prompt we
                     # don't recognise can't spin here.
@@ -1388,11 +1417,14 @@ class RedfishAdapter(BaseAdapter):
                         if not _IBMC_PAGER_RE.search(raw[-200:]):
                             break
                         channel.send(" ")
-                        raw += read_until_quiet(channel, quiet_ms=700, timeout=read_timeout)
+                        raw += read_until_prompt(channel, _IBMC_PROMPT_END_RE,
+                                                 timeout=read_timeout, quiet_ms=700,
+                                                 require_prompt=seen)
                     out.append({
                         "ok": True,
                         "command": cmd,
                         "output": _strip_cli_noise(raw, cmd),
+                        "raw": raw,
                     })
                 return out
             except Exception as exc:
@@ -1435,7 +1467,19 @@ class RedfishAdapter(BaseAdapter):
         # the first is a failure of the session, not of that command.
         if first.get("error"):
             return {"cliAvailable": False, "error": first["error"]}
-        return self._ibmc_parse_config(results)
+
+        cfg = self._ibmc_parse_config(results)
+        # Every field null while the session itself succeeded means the replies
+        # were not captured - a read that gave up before the BMC started
+        # answering, or a prompt we no longer recognise. Say so with the raw
+        # captures attached; diagnosing this from the UI alone cost an evening.
+        if cfg.get("fan", {}).get("mode") is None and not cfg.get("uid"):
+            logger.warning(
+                "iBMC %s: CLI session succeeded but nothing parsed. Raw captures: %s",
+                self.hostname,
+                [(r.get("command"), (r.get("raw") or "")[:200]) for r in results],
+            )
+        return cfg
 
     async def _ibmc_apply(self, *commands: str) -> dict:
         """Run setters and read the whole config back in the same session.
@@ -1616,7 +1660,11 @@ class RedfishAdapter(BaseAdapter):
         r = (await self._ibmc_cli([cmd], read_timeout=45))[0]
         if r.get("error"):
             return {"error": r["error"]}
-        return {"ok": True, "log": which, "output": r.get("output", "")}
+        # Fall back to the unstripped capture rather than showing an empty box:
+        # if the stripper ever over-matches, the user still sees the device's
+        # words and can tell us what they were.
+        return {"ok": True, "log": which,
+                "output": r.get("output") or (r.get("raw") or "").strip()}
 
     async def _ibmc_sel_clear(self, action: dict) -> dict:
         """`ipmcset -d sel -v clear` empties the SEL. It does NOT retire a
@@ -1644,7 +1692,8 @@ class RedfishAdapter(BaseAdapter):
         r = (await self._ibmc_cli([cmd], read_timeout=45))[0]
         if r.get("error"):
             return {"error": r["error"]}
-        return {"ok": True, "command": cmd, "output": r.get("output", "")}
+        return {"ok": True, "command": cmd,
+                "output": r.get("output") or (r.get("raw") or "").strip()}
 
     # ── actions ───────────────────────────────────────────────────────────────
 

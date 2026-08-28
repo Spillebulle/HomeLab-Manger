@@ -62,7 +62,7 @@ def _last(oid: str) -> str:
 
 # DGS-3120 emits each command's output in one or two bursts followed by the
 # prompt; once it stops producing data we're at the prompt. Shared with the
-# iBMC CLI path - see base.read_until_quiet.
+# iBMC CLI path (which needs a prompt-anchored variant) - see base.py.
 _read_quiet = read_until_quiet
 
 
