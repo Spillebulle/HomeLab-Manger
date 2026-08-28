@@ -1392,17 +1392,30 @@ class RedfishAdapter(BaseAdapter):
                 # iBMC is an interactive restricted shell - exec_command is not
                 # available on it, so drive a PTY the way we do the D-Link.
                 channel = client.invoke_shell(term="vt100", width=200, height=2000)
-                # Drain the banner, then send a bare newline and wait for the
-                # prompt to come back. That both proves the shell is ready and
-                # absorbs a first command that would otherwise be swallowed.
-                read_until_prompt(channel, _IBMC_PROMPT_END_RE, timeout=10, quiet_ms=500)
-                channel.send("\n")
-                primed = read_until_prompt(channel, _IBMC_PROMPT_END_RE,
-                                           timeout=10, quiet_ms=500)
-                # If the priming newline brought the prompt back we know what this
-                # device's prompt looks like, and can wait for it rather than for
-                # silence. If it did not, the silence fallback stays in play.
+                # Wait for the shell to present its first prompt before typing
+                # anything. This firmware can take seconds to get there, and a
+                # command sent in the meantime is echoed by the tty but QUEUED,
+                # unexecuted - so every read came back holding the echo and nothing
+                # else, and the fourth read showed the shell finally getting round to
+                # the first command. require_prompt is essential here: without it this
+                # read returns the moment the banner goes quiet, which is before the
+                # prompt exists, and the whole session then degrades to the silence
+                # rule it is meant to replace.
+                primed = read_until_prompt(channel, _IBMC_PROMPT_END_RE, timeout=15,
+                                           quiet_ms=1500, require_prompt=True)
                 seen = bool(_IBMC_PROMPT_END_RE.search(primed[-256:]))
+                if not seen:
+                    # Nudge it once - some firmwares want a newline to draw the
+                    # prompt - then take whatever comes back.
+                    channel.send("\n")
+                    primed += read_until_prompt(channel, _IBMC_PROMPT_END_RE,
+                                                timeout=8, quiet_ms=1500)
+                    seen = bool(_IBMC_PROMPT_END_RE.search(primed[-256:]))
+                if not seen:
+                    logger.warning(
+                        "iBMC %s: never saw the shell prompt (got %r). Falling back to "
+                        "a silence-based read, which can truncate a slow reply.",
+                        host, primed[-120:])
 
                 out: list[dict] = []
                 for cmd in commands:
