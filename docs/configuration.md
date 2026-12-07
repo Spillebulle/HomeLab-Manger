@@ -110,3 +110,36 @@ directory loses your themes and nothing else; the app falls back to Graphite.
 The format is shared with the other apps built to the same design principles, so
 a theme moves between them unchanged. `docs/ui-conventions.md` covers what the
 interface is made of.
+
+## Security
+
+The app is built for a trusted network. Device credentials are encrypted at rest
+and sign-in is throttled against guessing, but:
+
+- there is one account, with no roles, no multi-factor and no password-reset flow;
+- only sign-in is rate limited, there is no CORS allowlist, and HTTPS is opt-in,
+  so put it behind a reverse proxy with TLS if it faces the internet;
+- the credential key sits beside the database in `/data`, so whoever has the
+  volume has the credentials.
+
+Tailwind, Alpine and Chart.js load from a CDN at runtime. The typeface and icons
+are bundled, but a machine with no route out gets an unstyled page.
+
+## Building from source
+
+To build the image yourself:
+
+```bash
+git clone https://github.com/Spillebulle/HomeLab-Manger.git
+cd HomeLab-Manger
+docker build -t homelab-manger .
+```
+
+To run it without a container (one FastAPI process serves the API and the
+interface; there is no front-end build step):
+
+```powershell
+pip install -r requirements.txt
+$env:DB_PATH = "$PWD\homelab.db"
+uvicorn backend.main:app --reload --host 0.0.0.0 --port 8080
+```
