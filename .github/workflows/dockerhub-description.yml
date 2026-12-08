@@ -1,10 +1,11 @@
 name: Docker Hub description
 
 # The Docker Hub overview is written from README.md on every push to main that
-# changes it, so the two cannot drift. tools/dockerhub_readme.py turns the
-# README's HTML (the <picture> banner, the pictures beside the text) into the
-# plain Markdown Docker Hub renders, and fails if it meets HTML it cannot turn.
-# This builds no image: images are built on v* tags only (docker.yml).
+# changes it, so the two cannot drift. tools/dockerhub_readme.py (master copy in
+# Design-Principles) turns the README's HTML (the <picture> banner, pictures
+# beside the text) into the plain Markdown Docker Hub renders, and fails if it
+# meets HTML it cannot turn. This builds no image: images are built on v* tags.
+# The token must be a Read/Write/Delete Docker Hub personal access token.
 
 on:
   push:
@@ -21,18 +22,24 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Write the description from README.md
         run: python3 tools/dockerhub_readme.py
 
+      - name: Lower-case the Docker Hub user
+        id: hub
+        run: echo "user=$(printf '%s' "$DOCKERHUB_USERNAME" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
       - name: Send it to Docker Hub
         uses: peter-evans/dockerhub-description@v4
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          username: ${{ steps.hub.outputs.user }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-          repository: ${{ secrets.DOCKERHUB_USERNAME }}/homelab-manger
+          repository: ${{ steps.hub.outputs.user }}/homelab-manger
           readme-filepath: ./build/DOCKERHUB.md
           # The GitHub description, so the short line has one source too.
           short-description: ${{ github.event.repository.description }}

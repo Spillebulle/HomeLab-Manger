@@ -14,19 +14,35 @@ construct in the README fails the workflow instead of reaching Docker Hub broken
 
 .github/workflows/dockerhub-description.yml runs it on every push to main that
 touches the README or its pictures. There is no hand-kept copy to update.
+
+The master copy is Design-Principles/dockerhub_readme.py; every repository with
+a Docker Hub page carries it unchanged in tools/ (STYLE-GUIDE 17.2).
 """
 
 from __future__ import annotations
 
 import html
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
-REPO = "Spillebulle/HomeLab-Manger"
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def repository() -> str:
+    """owner/name: from Actions, else from the origin remote."""
+    if os.environ.get("GITHUB_REPOSITORY"):
+        return os.environ["GITHUB_REPOSITORY"]
+    url = subprocess.run(["git", "-C", str(ROOT), "remote", "get-url", "origin"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    return re.sub(r"\.git$", "", re.split(r"github\.com[/:]", url)[-1])
+
+
+REPO = repository()
 RAW = f"https://raw.githubusercontent.com/{REPO}/main/"
 BLOB = f"https://github.com/{REPO}/blob/main/"
-ROOT = Path(__file__).resolve().parent.parent
 
 
 def attr(tag: str, name: str) -> str:
