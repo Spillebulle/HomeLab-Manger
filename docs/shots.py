@@ -127,7 +127,7 @@ with sync_playwright() as pw:
 
     b.close()
 
-# The pictures README.md and docs/DOCKERHUB.md point at, under the names they
+# The pictures README.md (and so Docker Hub) points at, under the names they
 # use. Copied from the numbered set above rather than shot again, so the
 # README's picture and the walkthrough's picture can never disagree.
 # Each one is a screen with real content on it: a tab showing an error card or

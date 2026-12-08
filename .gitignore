@@ -55,3 +55,4 @@ themes/
 # five are committed; the rest are there to look at before a release.
 docs/images/[0-9]*.png
 docs/images/light/
+build/
